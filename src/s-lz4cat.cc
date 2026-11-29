@@ -1,319 +1,452 @@
-// //////////////////////////////////////////////////////////
-// smallz4cat.c
-// Copyright (c) 2016 Stephan Brumme. All rights reserved.
-// see http://create.stephan-brumme.com/smallz4/
+// s-lz4cat: fast LZ4 decompressor (LZ4 frame format, legacy frames, skippable frames).
 //
-// "MIT License":
-// Permission is hereby granted, free of charge, to any person obtaining a copy
-// of this software and associated documentation files (the "Software"),
-// to deal in the Software without restriction, including without limitation
-// the rights to use, copy, modify, merge, publish, distribute, sublicense,
-// and/or sell copies of the Software, and to permit persons to whom the Software
-// is furnished to do so, subject to the following conditions:
+// Usage:
+//   s-lz4cat [file.lz4]    # decompress file (or STDIN when none or "-") to STDOUT
 //
-// The above copyright notice and this permission notice shall be included
-// in all copies or substantial portions of the Software.
+// Whole blocks are read into memory and decoded with wide (16 byte) copies,
+// the same approach the reference lz4 uses. Every length and offset is bounds
+// checked, so corrupted input causes an error, never an out of bounds access.
 //
-// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
-// INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-// PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
-// HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-// OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
-// SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
-
-// This program is a shorter, more readable, albeit slower re-implementation of lz4cat ( https://github.com/Cyan4973/xxHash )
-
 // Limitations:
-// - skippable frames and legacy frames are not implemented (and most likely never will)
-// - checksums are not verified (see http://create.stephan-brumme.com/xxhash/ for a simple implementation)
+// - checksums (header, block, content) are skipped, not verified
+// - frames that need an external dictionary are rejected
 
-// Replace getByteFromIn() and sendToOut() by your own code if you need in-memory LZ4 decompression.
-// Corrupted data causes a call to error().
+#include <errno.h>
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
 
-#define _CRT_SECURE_NO_WARNINGS
-#include <stdint.h> // uint32_t
-#include <stdio.h>  // stdin/stdout/stderr, fopen, ...
-#include <stdlib.h> // exit()
-#include <string.h> // memcpy
+
+typedef uint8_t u8;
+
+static const uint32_t MagicModern       = 0x184D2204;
+static const uint32_t MagicLegacy       = 0x184C2102;
+static const uint32_t MagicSkippableMin = 0x184D2A50; // ... 0x184D2A5F
+static const size_t   History           = 64 * 1024;  // max match distance
+static const size_t   LegacyBlockSize   = 8 * 1024 * 1024;
+static const size_t   Slack             = 64;  // wild copies may run this far past a buffer's logical end
+static const size_t   ReadBufferSize    = 1024 * 1024;
 
 
-/// error handler
-void error(const char* msg)
+static void error(const char* msg)
 {
   fprintf(stderr, "ERROR: %s\n", msg);
   exit(1);
 }
 
 
-// ==================== I/O INTERFACE ====================
-
-
-// read one byte from input, see getByteFromIn()  for a basic implementation
-typedef unsigned char (*GET_BYTE)  ();
-// write several bytes,      see sendBytesToOut() for a basic implementation
-typedef void          (*SEND_BYTES)(const unsigned char*, unsigned int);
-
-/// input stream,  usually stdin
-static FILE* in = NULL;
-/// read a single byte (with simple buffering)
-static unsigned char getByteFromIn()
+static void* allocate(size_t size)
 {
-  // modify buffer size as you like ... for most use cases, bigger buffer aren't faster anymore - and even reducing to 1 byte works !
-#define READ_BUFFER_SIZE 4*1024
-  static unsigned char readBuffer[READ_BUFFER_SIZE];
-  static unsigned int  pos       = 0;
-  static unsigned int  available = 0;
-
-  // refill buffer
-  if (pos == available)
-  {
-    pos = 0;
-    available = fread(readBuffer, 1, READ_BUFFER_SIZE, in);
-    if (available == 0)
-      error("out of data");
-  }
-
-  // return a byte
-  return readBuffer[pos++];
-}
-
-/// output stream, usually stdout
-static FILE* out = NULL;
-/// write a block of bytes
-static void sendBytesToOut(const unsigned char* data, unsigned int numBytes)
-{
-  if (data != NULL && numBytes > 0)
-    fwrite(data, 1, numBytes, out);
+  void* p = calloc(1, size);
+  if (!p)
+    error("out of memory");
+  return p;
 }
 
 
-// ==================== LZ4 DECOMPRESSOR ====================
-
-
-/// decompress everything in input stream (accessed via getByte) and write to output stream (via sendBytes)
-void unlz4(GET_BYTE getByte, SEND_BYTES sendBytes)
+static inline uint32_t readLE32(const u8* p)
 {
-  // signature
-  unsigned char signature1 = getByte();
-  unsigned char signature2 = getByte();
-  unsigned char signature3 = getByte();
-  unsigned char signature4 = getByte();
-  uint32_t signature = (signature4 << 24) | (signature3 << 16) | (signature2 << 8) | signature1;
-  int isModern = (signature == 0x184D2204);
-  int isLegacy = (signature == 0x184C2102);
-  if (!isModern && !isLegacy)
-    error("invalid signature");
+  return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
 
-  unsigned char hasBlockChecksum   = 0;
-  unsigned char hasContentSize     = 0;
-  unsigned char hasContentChecksum = 0;
-  if (isModern)
+
+static inline bool isMagic(uint32_t v)
+{
+  return v == MagicModern || v == MagicLegacy || (v & 0xFFFFFFF0) == MagicSkippableMin;
+}
+
+
+// ==================== I/O ====================
+
+
+static int    inFd = 0;
+static u8*    inBuffer;
+static size_t inPos = 0;
+static size_t inLength = 0;
+
+
+// read until "size" bytes arrived or EOF
+static size_t readFd(u8* dst, size_t size)
+{
+  size_t done = 0;
+  while (done < size)
   {
-    // flags (version is ignored)
-    unsigned char flags = getByte();
-    hasBlockChecksum   = flags & 16;
-    hasContentSize     = flags &  8;
-    hasContentChecksum = flags &  4;
-
-    // ignore blocksize
-    getByte();
-
-    if (hasContentSize)
+    ssize_t r = read(inFd, dst + done, size - done);
+    if (r < 0)
     {
-      // ignore, skip 8 bytes
-      getByte(); getByte(); getByte(); getByte();
-      getByte(); getByte(); getByte(); getByte();
+      if (errno == EINTR)
+        continue;
+      error("cannot read input");
     }
-
-    // ignore header checksum (xxhash32 of everything up this point & 0xFF)
-    getByte();
-  }
-
-  // don't lower this value, backreferences can be 64kb far away
-#define HISTORY_SIZE 64*1024
-  // contains the latest decoded data
-  unsigned char history[HISTORY_SIZE];
-  // next free position in history[]
-  unsigned int  pos = 0;
-
-  // parse all blocks until blockSize == 0
-  while (1)
-  {
-    // block size
-    uint32_t blockSize = getByte();
-    blockSize |= (uint32_t)getByte() <<  8;
-    blockSize |= (uint32_t)getByte() << 16;
-    blockSize |= (uint32_t)getByte() << 24;
-
-    // highest bit set ?
-    unsigned char isCompressed = isLegacy || (blockSize & 0x80000000) == 0;
-    if (isModern)
-      blockSize &= 0x7FFFFFFF;
-
-    // stop after last block
-    if (blockSize == 0)
+    if (r == 0)
       break;
+    done += (size_t)r;
+  }
+  return done;
+}
 
-    if (isCompressed)
+
+// copy the next "size" input bytes to dst, returns fewer only at EOF
+static size_t getBytes(u8* dst, size_t size)
+{
+  size_t done = inLength - inPos;
+  if (done > size)
+    done = size;
+  memcpy(dst, inBuffer + inPos, done);
+  inPos += done;
+  if (done == size)
+    return done;
+
+  // buffer is drained: big requests bypass it
+  if (size - done >= ReadBufferSize)
+    return done + readFd(dst + done, size - done);
+
+  inLength = readFd(inBuffer, ReadBufferSize);
+  inPos    = size - done < inLength ? size - done : inLength;
+  memcpy(dst + done, inBuffer, inPos);
+  return done + inPos;
+}
+
+
+static void getExactly(u8* dst, size_t size)
+{
+  if (getBytes(dst, size) != size)
+    error("unexpected end of input");
+}
+
+
+static void skipBytes(size_t size)
+{
+  u8 scratch[4096];
+  while (size > 0)
+  {
+    size_t chunk = size < sizeof(scratch) ? size : sizeof(scratch);
+    getExactly(scratch, chunk);
+    size -= chunk;
+  }
+}
+
+
+static void writeOut(const u8* data, size_t size)
+{
+  while (size > 0)
+  {
+    ssize_t w = write(1, data, size);
+    if (w < 0)
     {
-      // decompress block
-      uint32_t blockOffset = 0;
-      while (blockOffset < blockSize)
+      if (errno == EINTR)
+        continue;
+      error("cannot write output");
+    }
+    data += w;
+    size -= (size_t)w;
+  }
+}
+
+
+// ==================== LZ4 BLOCK DECODER ====================
+
+
+static inline void copy8 (u8* dst, const u8* src) { memcpy(dst, src,  8); }
+static inline void copy16(u8* dst, const u8* src) { memcpy(dst, src, 16); }
+
+// copy 16 bytes at a time until dst reaches end (may write up to 15 bytes past end)
+static inline void wildCopy16(u8* dst, const u8* src, u8* end)
+{
+  do
+  {
+    copy16(dst, src);
+    dst += 16;
+    src += 16;
+  } while (dst < end);
+}
+
+
+// Decode one compressed block ip[0..size) to op. Matches may reach back to
+// "lowest" (start of the history). Both buffers need Slack spare bytes past
+// iend/oend. Returns the new output position.
+static u8* decodeBlock(const u8* ip, size_t size, u8* op, u8* const oend, const u8* const lowest)
+{
+  const u8* const iend = ip + size;
+
+  for (;;)
+  {
+    if (ip >= iend)
+      error("corrupted block");
+    const unsigned token = *ip++;
+
+    // literals
+    size_t length = token >> 4;
+    if (length == 15)
+    {
+      unsigned s;
+      do
       {
-        // get a token
-        unsigned char token = getByte();
+        if (ip >= iend)
+          error("corrupted block");
+        s = *ip++;
+        length += s;
+      } while (s == 255);
+    }
+    if (length > (size_t)(iend - ip) || length > (size_t)(oend - op))
+      error("corrupted block");
+    if (length <= 16)
+      copy16(op, ip);
+    else
+      wildCopy16(op, ip, op + length);
+    op += length;
+    ip += length;
 
-        blockOffset++;
+    // the last sequence has literals only
+    if (ip == iend)
+      return op;
 
-        // determine number of literals
-        uint32_t numLiterals = (token >> 4) & 0x0F;
-        if (numLiterals == 15)
-        {
-          // number of literals length encoded in more than 1 byte
-          unsigned char current;
-          do
-          {
-            current = getByte();
-            numLiterals += current;
-            blockOffset++;
-          } while (current == 255);
-        }
+    // match offset
+    if (iend - ip < 2)
+      error("corrupted block");
+    const size_t offset = (size_t)ip[0] | ((size_t)ip[1] << 8);
+    ip += 2;
+    if (offset == 0 || offset > (size_t)(op - lowest))
+      error("invalid offset");
 
-        blockOffset += numLiterals;
-        // copy all those literals
-        while (numLiterals-- > 0)
-        {
-          history[pos++] = getByte();
+    // match length
+    length = token & 15;
+    if (length == 15)
+    {
+      unsigned s;
+      do
+      {
+        if (ip >= iend)
+          error("corrupted block");
+        s = *ip++;
+        length += s;
+      } while (s == 255);
+    }
+    length += 4;
+    if (length > (size_t)(oend - op))
+      error("corrupted block");
 
-          // flush output buffer
-          if (pos == HISTORY_SIZE)
-          {
-            sendBytes(history, HISTORY_SIZE);
-            pos = 0;
-          }
-        }
-
-        // last token has only literals
-        if (blockOffset == blockSize)
-          break;
-
-        // match distance is encoded by two bytes (little endian)
-        blockOffset += 2;
-        uint32_t delta = getByte();
-        delta |= (uint32_t)getByte() << 8;
-        // zero isn't allowed
-        if (delta == 0)
-          error("invalid offset");
-
-        // match length (must be >= 4, therefore length is stored minus 4)
-        uint32_t matchLength = 4 + (token & 0x0F);
-        if (matchLength == 4 + 0x0F)
-        {
-          unsigned char current;
-          do // match length encoded in more than 1 byte
-          {
-            current = getByte();
-            matchLength += current;
-            blockOffset++;
-          } while (current == 255);
-        }
-
-        // copy match
-        uint32_t reference = (pos >= delta) ? pos - delta : HISTORY_SIZE + pos - delta;
-        if (pos + matchLength < HISTORY_SIZE && reference + matchLength < HISTORY_SIZE)
-        {
-          // fast copy
-          if (pos >= reference + matchLength || reference >= pos + matchLength)
-          {
-            // non-overlapping
-            memcpy(history + pos, history + reference, matchLength);
-            pos += matchLength;
-          }
-          else
-          {
-            // overlapping
-            while (matchLength-- > 0)
-              history[pos++] = history[reference++];
-          }
-        }
-        else
-        {
-          // slower copy, have to take care of buffer limits
-          while (matchLength-- > 0)
-          {
-            // copy single byte
-            history[pos++] = history[reference++];
-
-            // cannot write anymore ? => wrap around
-            if (pos == HISTORY_SIZE)
-            {
-              // flush output buffer
-              sendBytes(history, HISTORY_SIZE);
-              pos = 0;
-            }
-            // cannot read anymore ? => wrap around
-            if (reference == HISTORY_SIZE)
-              reference = 0;
-          }
-        }
-      }
-
-      // all legacy blocks must be completely filled - except for the last one
-      if (isLegacy && blockSize < 8*1024*1024)
-        break;
+    // copy match
+    const u8* match = op - offset;
+    u8* const end = op + length;
+    if (offset >= 16)
+    {
+      wildCopy16(op, match, end);
+    }
+    else if (offset >= 8)
+    {
+      do
+      {
+        copy8(op, match);
+        op += 8;
+        match += 8;
+      } while (op < end);
     }
     else
     {
-      // copy uncompressd data and add to history, too (if next block is compressed and some matches refer to this block)
-      while (blockSize-- > 0)
-      {
-        // copy a byte ...
-        history[pos++] = getByte();
-        // ... until buffer is full => send to output
-        if (pos == HISTORY_SIZE)
-        {
-          sendBytes(history, HISTORY_SIZE);
-          pos = 0;
-        }
-      }
+      // short repeating pattern: lay down 8 bytes one at a time, then copy
+      // 8-byte chunks from the nearest distance that is a multiple of offset
+      for (int i = 0; i < 8; i++)
+        op[i] = match[i];
+      const size_t distance = offset * ((8 + offset - 1) / offset);
+      for (u8* p = op + 8; p < end; p += 8)
+        copy8(p, p - distance);
     }
+    op = end;
+  }
+}
+
+
+// ==================== FRAMES ====================
+
+
+// output buffer: [History bytes of previous output][current block][Slack]
+static u8*    outBuffer   = NULL;
+static size_t outCapacity = 0; // max block size outBuffer was made for
+static u8*    blockBuffer = NULL;
+static size_t blockCapacity = 0;
+
+
+static void reserveBuffers(size_t maxDecoded, size_t maxCompressed)
+{
+  if (maxDecoded > outCapacity)
+  {
+    free(outBuffer);
+    outBuffer   = (u8*)allocate(History + maxDecoded + Slack);
+    outCapacity = maxDecoded;
+  }
+  if (maxCompressed > blockCapacity)
+  {
+    free(blockBuffer);
+    blockBuffer   = (u8*)allocate(maxCompressed + Slack);
+    blockCapacity = maxCompressed;
+  }
+}
+
+
+// keep the newest History bytes of [start - historyLength, start + produced) in front of start
+static size_t keepHistory(u8* start, size_t historyLength, size_t produced)
+{
+  size_t total = historyLength + produced;
+  size_t keep  = total < History ? total : History;
+  memmove(start - keep, start + produced - keep, keep);
+  return keep;
+}
+
+
+static void decodeFrame()
+{
+  u8 descriptor[2];
+  getExactly(descriptor, 2);
+  const u8 flags = descriptor[0];
+  if ((flags >> 6) != 1)
+    error("unsupported frame version");
+  if (flags & 1)
+    error("frames that need a dictionary are not supported");
+
+  const bool independent        = (flags & 0x20) != 0;
+  const bool hasBlockChecksum   = (flags & 0x10) != 0;
+  const bool hasContentSize     = (flags & 0x08) != 0;
+  const bool hasContentChecksum = (flags & 0x04) != 0;
+
+  const unsigned blockSizeId = (descriptor[1] >> 4) & 7;
+  if (blockSizeId < 4)
+    error("invalid block size");
+  const size_t maxBlockSize = (size_t)64 * 1024 << (2 * (blockSizeId - 4));
+
+  // content size (ignored) + header checksum (not verified)
+  skipBytes((hasContentSize ? 8 : 0) + 1);
+
+  reserveBuffers(maxBlockSize, maxBlockSize);
+  u8* const start = outBuffer + History;
+  size_t historyLength = 0;
+
+  for (;;)
+  {
+    u8 sizeBytes[4];
+    getExactly(sizeBytes, 4);
+    uint32_t blockSize = readLE32(sizeBytes);
+    if (blockSize == 0)
+      break; // end mark
+
+    const bool isUncompressed = (blockSize & 0x80000000) != 0;
+    blockSize &= 0x7FFFFFFF;
+    if (blockSize > maxBlockSize)
+      error("block too large");
+
+    size_t produced;
+    if (isUncompressed)
+    {
+      getExactly(start, blockSize);
+      produced = blockSize;
+    }
+    else
+    {
+      getExactly(blockBuffer, blockSize);
+      u8* end = decodeBlock(blockBuffer, blockSize, start, start + maxBlockSize,
+                            start - (independent ? 0 : historyLength));
+      produced = (size_t)(end - start);
+    }
+    writeOut(start, produced);
+
+    if (!independent)
+      historyLength = keepHistory(start, historyLength, produced);
 
     if (hasBlockChecksum)
-    {
-      // ignore checksum, skip 4 bytes
-      getByte(); getByte(); getByte(); getByte();
-    }
+      skipBytes(4);
   }
 
   if (hasContentChecksum)
-  {
-    // ignore checksum, skip 4 bytes
-    getByte(); getByte(); getByte(); getByte();
-  }
+    skipBytes(4);
+}
 
-  // flush output buffer
-  sendBytes(history, pos);
+
+// legacy frames run until EOF or until the next frame's magic number,
+// returns true when "nextMagic" holds the start of another frame
+static bool decodeLegacyFrame(uint32_t* nextMagic)
+{
+  const size_t maxCompressed = LegacyBlockSize + LegacyBlockSize / 255 + 16;
+  reserveBuffers(LegacyBlockSize, maxCompressed);
+  u8* const start = outBuffer + History;
+
+  for (;;)
+  {
+    u8 sizeBytes[4];
+    size_t got = getBytes(sizeBytes, 4);
+    if (got == 0)
+      return false;
+    if (got != 4)
+      error("unexpected end of input");
+
+    const uint32_t blockSize = readLE32(sizeBytes);
+    if (isMagic(blockSize))
+    {
+      *nextMagic = blockSize;
+      return true;
+    }
+    if (blockSize > maxCompressed)
+      error("block too large");
+
+    getExactly(blockBuffer, blockSize);
+    u8* end = decodeBlock(blockBuffer, blockSize, start, start + LegacyBlockSize, start);
+    writeOut(start, (size_t)(end - start));
+  }
 }
 
 
 // ==================== COMMAND-LINE HANDLING ====================
 
 
-/// parse command-line
 int main(int argc, const char* argv[])
 {
-  // default input/output streams
-  in = stdin; out = stdout;
-
-  // first command-line parameter is our input filename / but ignore "-" which stands for STDIN
-  if (argc == 2 && argv[1][0] != '-' && argv[1][1] != '\0')
+  // first command-line parameter is the input file, "-" (or none) stands for STDIN
+  if (argc >= 2 && strcmp(argv[1], "-") != 0)
   {
-    in = fopen(argv[1], "rb");
-    if (!in)
+    inFd = open(argv[1], O_RDONLY);
+    if (inFd < 0)
       error("file not found");
   }
+  inBuffer = (u8*)allocate(ReadBufferSize);
 
-  // and go !
-  unlz4(getByteFromIn, sendBytesToOut);
+  u8 magicBytes[4];
+  if (getBytes(magicBytes, 4) != 4)
+    error("invalid signature");
+  uint32_t magic = readLE32(magicBytes);
+
+  // decode all concatenated frames
+  for (;;)
+  {
+    if (magic == MagicModern)
+    {
+      decodeFrame();
+    }
+    else if (magic == MagicLegacy)
+    {
+      if (decodeLegacyFrame(&magic))
+        continue;
+      break;
+    }
+    else if ((magic & 0xFFFFFFF0) == MagicSkippableMin)
+    {
+      u8 sizeBytes[4];
+      getExactly(sizeBytes, 4);
+      skipBytes(readLE32(sizeBytes));
+    }
+    else
+    {
+      error("invalid signature");
+    }
+
+    size_t got = getBytes(magicBytes, 4);
+    if (got == 0)
+      break;
+    if (got != 4)
+      error("unexpected end of input");
+    magic = readLE32(magicBytes);
+  }
+
   return 0;
 }
