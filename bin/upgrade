@@ -1,21 +1,48 @@
 #!/usr/bin/env zsh
 # @author: Daniel (dmilith) Dettlaff (dmilith at me dot com)
 
+# Work in the Sofin checkout this script belongs to, wherever it's called from:
+cd "${0:A:h}/.." || exit 1
+
 # NOTE: `s` is a shell function, so call Sofin binary directly:
 case "$(uname)" in
     Darwin)
-        _sofin_bin="/Users/Shared/Software/Sofin/bin/s"
+        _software_dir="/Users/Shared/Software"
         ;;
     *)
-        _sofin_bin="/Software/Sofin/bin/s"
+        _software_dir="/Software"
         ;;
 esac
+_sofin_bin="${_software_dir}/Sofin/bin/s"
 
-which git >/dev/null 2>&1
-if [ "0" != "${?}" ]; then
+if ! command -v git >/dev/null 2>&1; then
     "${_sofin_bin}" i Git || exit 1
+    # this shell's PATH was set before Git was installed:
+    export PATH="${_software_dir}/Git/exports:${PATH}"
+    if ! command -v git >/dev/null 2>&1; then
+        printf "%b\n" "ERROR: git is still not available after installing Git. Nothing was upgraded." >&2
+        exit 1
+    fi
 fi
-git reset --hard
-git pull
-bin/install
 
+_before="$(git rev-parse --short HEAD)" || exit 1
+
+# Fetch and move the checkout exactly to its upstream branch. Any failure stops
+# here, so bin/install never reinstalls the old checkout and reports success:
+if ! git fetch; then
+    printf "%b\n" "ERROR: git fetch failed. Nothing was upgraded." >&2
+    exit 1
+fi
+if ! git reset --hard '@{upstream}'; then
+    printf "%b\n" "ERROR: git reset to upstream failed. Nothing was upgraded." >&2
+    exit 1
+fi
+
+_after="$(git rev-parse --short HEAD)"
+if [ "${_before}" = "${_after}" ]; then
+    printf "%b\n" "Checkout already at: ${_after} (upstream: $(git rev-parse --abbrev-ref '@{upstream}')), reinstalling it."
+else
+    printf "%b\n" "Checkout updated: ${_before} -> ${_after}"
+fi
+
+exec bin/install
